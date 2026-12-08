@@ -506,7 +506,7 @@
       step = 4; badge = 'STEP 04 / 05'; title = '温度曲线采集中'; time = '约 10 分钟（仿真加速）';
       desc = '点火后样品在高压纯氧中完全燃烧，ConST685 正以 1 Hz 连续记录内筒水温。';
       actions = `<button class="btn btn-warm" data-action="fastforward" type="button">快进至结果</button>`;
-      note = '真实实验中，需要等待温度曲线充分稳定后再读取终点温度。';
+      note = '真实实验中，要记录到温度进入缓慢散热段，再用前、后两条基线外推求 ΔT。';
     } else if (state.calibrating) {
       step = 2; badge = 'STEP 02 / 05'; title = '正在标定量热系统'; time = `约 ${Math.max(1, Math.ceil((1 - state.calProgress) * 3))} 秒`;
       desc = '燃烧 0.5000 g 苯甲酸标准物质，用已知燃烧热反推弹体热容 C弹。';
@@ -791,18 +791,18 @@
           els.scene.classList.remove('is-burning');
           els.scene.classList.add('is-transferring');
           els.runToast.className = 'run-toast';
-          els.runToastTitle.textContent = '燃烧结束 · 热量继续传递';
-          els.runToastText.textContent = '火焰熄灭，热量仍在内筒水中扩散';
-          setLiveState('running', '能量扩散 · 数据采集中');
+          els.runToastTitle.textContent = '燃烧结束 · 温度见顶';
+          els.runToastText.textContent = '放热停止，内筒水开始向环境缓慢散热';
+          setLiveState('running', '散热 · 数据采集中');
         }
       } else if (revealT >= 420) {
         if (lastPhase !== 'settle') {
           lastPhase = 'settle';
           els.scene.classList.remove('is-transferring');
           els.runToast.className = 'run-toast';
-          els.runToastTitle.textContent = '温度趋稳 · 等待终点';
-          els.runToastText.textContent = 'ConST685 持续记录至 10 min';
-          setLiveState('running', '稳定 · 数据采集中');
+          els.runToastTitle.textContent = '末期基线 · 记录散热';
+          els.runToastText.textContent = '温度按固定斜率下降，记录到 10 min 用于外推校正';
+          setLiveState('running', '末期基线 · 数据采集中');
         }
       }
       if (progress < 1) requestAnimationFrame(frame);
@@ -834,6 +834,8 @@
     const dTTrue = qTotalTrue / cTotal;
     const targetDt = Math.max(0.12, dTTrue + gaussian(0, 0.00055));
     const t0 = state.ambientTemp + 0.002 + gaussian(0, 0.00035);
+    const TAU = 26;        // 主期升温时间常数 / s
+    const COOL = 0.00085;  // 末期散热速率 / (K·s⁻¹)，按与环境温差近似为线性漂移
     const points = [];
     for (let t = 0; t <= RUN_SECONDS; t++) {
       let temp;
@@ -841,15 +843,37 @@
         temp = t0 + 0.0000025 * t + gaussian(0, 0.00011);
       } else {
         const s = t - 60;
-        const rise = targetDt * (1 - Math.exp(-s / 28));
-        const cooling = 0.0000175 * s;
-        temp = t0 + rise - cooling + gaussian(0, 0.00013);
+        const rise = targetDt * (1 - Math.exp(-s / TAU));
+        // 放热逐渐被散热抵消：越过最高点后，温度按散热速率缓慢下降，不会停在最高点
+        temp = t0 + rise - COOL * s + gaussian(0, 0.00013);
       }
       points.push({ t, temp });
     }
-    const initialTemp = mean(points.filter(p => p.t >= 30 && p.t <= 60).map(p => p.temp));
-    const finalTemp = mean(points.filter(p => p.t >= 555 && p.t <= 600).map(p => p.temp));
-    const dTRead = finalTemp - initialTemp;
+
+    /* 雷诺校正：前期(0–60 s)、末期(540–600 s)各拟合一条直线，
+       外推到主期温升达到 60% 的时刻，两线之差即校正温升 ΔT */
+    const fitLine = (from, to) => {
+      const seg = points.filter(p => p.t >= from && p.t <= to);
+      const n = seg.length;
+      const sx = seg.reduce((a, p) => a + p.t, 0);
+      const sy = seg.reduce((a, p) => a + p.temp, 0);
+      const sxx = seg.reduce((a, p) => a + p.t * p.t, 0);
+      const sxy = seg.reduce((a, p) => a + p.t * p.temp, 0);
+      const denom = n * sxx - sx * sx;
+      const slope = denom === 0 ? 0 : (n * sxy - sx * sy) / denom;
+      const intercept = (sy - slope * sx) / n;
+      return { slope, intercept, at: tt => intercept + slope * tt };
+    };
+    const preFit = fitLine(0, 60);
+    const postFit = fitLine(540, RUN_SECONDS);
+    const peak = points.reduce((m, p) => (p.temp > m.temp ? p : m), points[0]);
+    const tIgnition = 60;
+    const baselineAtIgnition = preFit.at(tIgnition);
+    const sixtyPercent = baselineAtIgnition + 0.6 * (peak.temp - baselineAtIgnition);
+    const tCorr = (points.find(p => p.t > tIgnition && p.temp >= sixtyPercent) || { t: tIgnition + 30 }).t;
+    const initialTemp = preFit.at(45);
+    const finalTemp = postFit.at(570);
+    const dTRead = postFit.at(tCorr) - preFit.at(tCorr);
     const qTotalMeasured = cTotal * dTRead;
     const qFoodMeasured = qTotalMeasured - qCotton - Q_WIRE + Q_HNO3;
     const cv = Math.max(0.5, qFoodMeasured / (state.sampleMass * 1000));
@@ -887,6 +911,11 @@
       initialTemp,
       finalTemp,
       dTRead,
+      preFit,
+      postFit,
+      tCorr,
+      peakTemp: peak.temp,
+      peakT: peak.t,
       foodKey: state.food,
       sampleMass: state.sampleMass,
       cottonMass: state.cottonMass,
@@ -1109,6 +1138,8 @@
     let yMax = state.ambientTemp + 0.65;
     if (hasData) {
       const temps = run.points.slice(0, Math.max(2, Math.floor(visibleT) + 1)).map(p => p.temp);
+      if (run.preFit) temps.push(run.preFit.at(45));
+      if (run.postFit && visibleT >= 540) temps.push(run.postFit.at(RUN_SECONDS), run.postFit.at(run.tCorr));
       yMin = Math.min(...temps) - 0.045;
       yMax = Math.max(...temps) + 0.11;
       if (yMax - yMin < 0.35) { yMax = yMin + 0.35; }
@@ -1160,13 +1191,28 @@
     const endT = Math.min(RUN_SECONDS, visibleT);
     const visiblePoints = points.filter(p => p.t <= endT);
 
-    // extrapolated final temperature line
-    const extrapY = y(run.initialTemp + run.dTRead);
-    ctx.strokeStyle = 'rgba(238, 139, 57, .75)';
-    ctx.setLineDash([4, 4]);
-    ctx.lineWidth = 1.1;
-    ctx.beginPath(); ctx.moveTo(x(60), extrapY); ctx.lineTo(x(RUN_SECONDS), extrapY); ctx.stroke();
-    ctx.setLineDash([]);
+    // 雷诺外推：前期、末期两条基线外推到校正时刻
+    if (run.preFit && visibleT >= 60) {
+      const endT = Math.min(RUN_SECONDS, run.tCorr + 45);
+      ctx.strokeStyle = 'rgba(96, 128, 148, .85)';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(x(0), y(run.preFit.at(0)));
+      ctx.lineTo(x(endT), y(run.preFit.at(endT)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (run.postFit && visibleT >= 540) {
+      ctx.strokeStyle = 'rgba(238, 139, 57, .9)';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(x(run.tCorr), y(run.postFit.at(run.tCorr)));
+      ctx.lineTo(x(RUN_SECONDS), y(run.postFit.at(RUN_SECONDS)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // ignition marker
     if (visibleT >= 60) {
@@ -1217,9 +1263,9 @@
       ctx.textAlign = 'right';
       ctx.fillText('T₀', x(45) - 5, iy - 4);
     }
-    // final marker
+    // final marker（落在末期基线上）
     if (visibleT >= 540) {
-      const fy = y(run.initialTemp + run.dTRead);
+      const fy = y(run.postFit ? run.postFit.at(570) : run.finalTemp);
       ctx.fillStyle = '#fff';
       ctx.strokeStyle = '#d9771e';
       ctx.lineWidth = 1.4;
@@ -1228,6 +1274,43 @@
       ctx.font = '7px "Cascadia Mono", monospace';
       ctx.textAlign = 'left';
       ctx.fillText('T₁', x(570) + 5, fy - 4);
+    }
+
+    // ΔT 标注：校正时刻上，两条外推基线的差值
+    if (run.preFit && run.postFit && visibleT >= 540) {
+      const tc = run.tCorr;
+      const yTop = y(run.postFit.at(tc));
+      const yBot = y(run.preFit.at(tc));
+      const xx = x(tc);
+      ctx.strokeStyle = 'rgba(217, 119, 30, .95)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(xx, yTop); ctx.lineTo(xx, yBot); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(xx - 4, yTop); ctx.lineTo(xx + 4, yTop);
+      ctx.moveTo(xx - 4, yBot); ctx.lineTo(xx + 4, yBot);
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(xx, yTop, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(xx, yBot, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(217, 119, 30, .95)';
+      ctx.beginPath(); ctx.arc(xx, yTop, 2.4, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(xx, yBot, 2.4, 0, Math.PI * 2); ctx.stroke();
+
+      const label = `ΔT = ${run.dTRead.toFixed(3)} K`;
+      ctx.font = '600 7.5px "Cascadia Mono", Consolas, monospace';
+      const tw = ctx.measureText(label).width + 10;
+      let bx = xx + 7;
+      if (bx + tw > width - pad.r) bx = xx - tw - 7;
+      const by = Math.max(pad.t + 2, (yTop + yBot) / 2 - 8);
+      roundRect(ctx, bx, by, tw, 15, 4);
+      ctx.fillStyle = 'rgba(255, 248, 240, .95)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(217, 119, 30, .45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#b4651a';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, bx + 5, by + 10.5);
     }
 
     // live dot
@@ -1308,7 +1391,7 @@
       let phase = '基线';
       if (t === 60) phase = '点火';
       else if (t > 60 && t < 220) phase = '燃烧上升';
-      else if (t >= 220) phase = '稳定 / 终点';
+      else phase = '散热 / 末期基线';
       return `<tr><td>${t}</td><td>${p.temp.toFixed(4)}</td><td>${phase}</td></tr>`;
     }).join('');
     const calText = state.calibration.factory
@@ -1331,12 +1414,13 @@
         <div><span>引燃棉线</span><b>${run.cottonMass.toFixed(3)} g</b></div>
         <div><span>环境温度</span><b>${run.ambientTemp.toFixed(1)} °C</b></div>
         <div><span>系统热容</span><b>${(run.cTotal / 1000).toFixed(2)} kJ/K</b></div>
-        <div><span>校正温升</span><b>${run.dTRead.toFixed(4)} K</b></div>
+        <div><span>校正温升 ΔT</span><b>${run.dTRead.toFixed(4)} K</b></div>
       </div>
 
       <div class="report-section">
         <h3>一、实验原理</h3>
         <p>将已知质量的食物样品置于高压纯氧的氧弹中完全燃烧，释放的热量被内筒水与量热系统吸收。由系统热容和校正温升求得总放热量，扣除引燃棉线、点火丝与硝酸生成热后，得到样品的燃烧热。</p>
+        <p>量热系统与环境始终有热交换，温度越过最高点后会按固定斜率缓慢下降，直接取最高点会高估温升。本实验用雷诺校正：分别拟合点火前与末期的基线，外推到主期温升达到 60% 的时刻（t = ${run.tCorr.toFixed(0)} s），两条外推线之差即校正温升 ΔT。</p>
         <div class="report-formula">Q总 = (C弹 + m水·c水) · ΔT<br>Q食物 = Q总 − m引·CV引 − Q点火丝 + Q硝酸<br>CV = Q食物 / m样</div>
       </div>
 
@@ -1384,6 +1468,9 @@
     rows.push(['环境温度(°C)', run.ambientTemp.toFixed(1)]);
     rows.push(['系统热容(kJ/K)', (run.cTotal / 1000).toFixed(3)]);
     rows.push(['校正温升(K)', run.dTRead.toFixed(4)]);
+    rows.push(['雷诺外推时刻(s)', run.tCorr.toFixed(1)]);
+    rows.push(['前期基线斜率(K/s)', run.preFit.slope.toExponential(3)]);
+    rows.push(['末期基线斜率(K/s)', run.postFit.slope.toExponential(3)]);
     rows.push(['燃烧热(kJ/g)', run.cv.toFixed(3)]);
     rows.push(['燃烧热(kcal/100g)', run.kcal.toFixed(1)]);
     rows.push(['扩展不确定度(kJ/g, k=2)', run.uKj.toFixed(3)]);
@@ -1395,7 +1482,7 @@
       let phase = '基线';
       if (p.t === 60) phase = '点火';
       else if (p.t > 60 && p.t < 220) phase = '燃烧上升';
-      else if (p.t >= 220) phase = '稳定/终点';
+      else phase = '散热/末期基线';
       rows.push([p.t, p.temp.toFixed(4), phase]);
     });
     const csv = '\uFEFF' + rows.map(r => r.map(csvEscape).join(',')).join('\r\n');
@@ -1477,7 +1564,7 @@
   }
 
   function showChartInfo() {
-    toast('读数方法：取点火前 30 s 平均温度 T₀，取燃烧结束后稳定段平均温度 T₁；Δt = T₁ − T₀，并按热损失外推修正。', 'info', 6200);
+    toast('读数方法（雷诺校正）：记录点火前 60 s 的基线，燃烧结束后再记 60 s 散热基线，把两条基线外推到主期温升达到 60% 的时刻，两条外推线的温差才是校正温升 ΔT。', 'info', 7600);
   }
 
   function toggleSound() {
